@@ -32,6 +32,9 @@ In ```jsons/credentials.json```, change the username to your mijia username. The
 
 #### Important Coordinates
 
+## License
+This project is prohibited for commercial use upon request.
+
 ## Reference
 Home Assistant Roborock - [https://github.com/humbertogontijo/homeassistant-roborock](https://github.com/humbertogontijo/homeassistant-roborock)
 Roborock Python API - [https://github.com/Python-roborock/python-roborock](https://github.com/Python-roborock/python-roborock)
