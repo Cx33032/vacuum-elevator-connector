@@ -1,167 +1,206 @@
-import asyncio, json, requests
+"""Control the Roborock vacuum.
 
-from roborock import HomeDataProduct, DeviceData, RoborockCommand, UserData
-from roborock.version_1_apis import RoborockMqttClientV1, RoborockLocalClientV1
+Commands go to the robot over the local network (python-roborock). The
+robot's state (idle, cleaning, returning, docked, ...) is read from Home
+Assistant, which is more reliable for polling.
+"""
+import asyncio
+import logging
+
+import requests
+from roborock import DeviceData, HomeDataProduct, RoborockCommand, UserData
+from roborock.version_1_apis import RoborockLocalClientV1, RoborockMqttClientV1
 from roborock.web_api import RoborockApiClient
 
 from const import (
-    VACUUM_ENTITY_ID,
-    HOME_ASSISTENT_URL,
-    HOME_ASSISTENT_PORT,
-    HOME_ASSISTANT_API_KEY,
-    JSON_FILE_PATH,
-    FLOOR_MINIMUM,
-    FLOOR_MAXIMUM,
+    CREDENTIALS,
     DOCK_FLOOR,
+    FLOOR_MAP_REFERENCE,
+    HOME_ASSISTANT_API_KEY,
+    HOME_ASSISTANT_PORT,
+    HOME_ASSISTANT_TIMEOUT,
+    HOME_ASSISTANT_URL,
+    JSON_FILE_PATH,
+    POSITION_DATA,
     ROBOROCK_AUTH,
     ROOMS_DATA,
-    FLOOR_MAP_REFERENCE,
+    STATE_POLL_INTERVAL,
+    VACUUM_ENTITY_ID,
 )
+from utils import load_json, save_json, state_matches
 
-floor_map_reference = {
-    "3": 2,
-    "2": 1,
-    "1": 0,
-}
+logger = logging.getLogger(__name__)
 
-class Vacuum():
-    def __init__(self, credentials: str, auth: str, positions: str, rooms: str, entity_id: str = VACUUM_ENTITY_ID):
-        # Load the credentials, auth, and positions from the given files
-        self.credentials = json.loads(open(credentials, 'r', encoding='utf-8').read())
-        self.auth = json.loads(open(auth, 'r', encoding='utf-8').read())
-        self.user_data = UserData.from_dict(json.loads(open(auth, 'r', encoding='utf-8').read()))
-        self.position_data = json.loads(open(positions, 'r', encoding='utf-8').read())
-        self.rooms = json.loads(open(rooms, 'r', encoding='utf-8').read())
+
+class Vacuum:
+    def __init__(
+        self,
+        credentials: str,
+        auth: str,
+        positions: str,
+        rooms: str,
+        entity_id: str = VACUUM_ENTITY_ID,
+    ):
+        """``credentials``, ``auth``, ``positions`` and ``rooms`` are paths to JSON files."""
+        self.credentials = load_json(credentials)
+        self.auth_path = auth
+        self.auth = load_json(auth)
+        self.user_data = None  # set by login(); the cached auth file may be empty
+        self.position_data = load_json(positions)
+        self.rooms = load_json(rooms)
         self.api = None
         self.home_data = None
         self.device_data = None
         self.map_floor = DOCK_FLOOR
         self.entity_id = entity_id
-        self.is_available = True # Flag to check if the vacuum is available
-    
+        self.is_available = True  # Flag to check if the vacuum is available
+
     def get_availability(self) -> bool:
-        # Check if the vacuum is available
         return self.is_available
-    
-    def get_vacuum_status(self) -> str: 
-        # Get the vacuum status from the Home Assistant API
-        url = f"{HOME_ASSISTENT_URL}:{HOME_ASSISTENT_PORT}/api/states/{self.entity_id}" # Create the URL for the Home Assistant API
+
+    # --- State (Home Assistant) ----------------------------------------------
+
+    def get_vacuum_status(self) -> str:
+        """Return the vacuum state from Home Assistant (idle, cleaning, docked, ...)."""
+        url = f"{HOME_ASSISTANT_URL}:{HOME_ASSISTANT_PORT}/api/states/{self.entity_id}"
         headers = {
-            "Authorization": f"Bearer {HOME_ASSISTANT_API_KEY}", # Set the authorization header with the Home Assistant API key
+            "Authorization": f"Bearer {HOME_ASSISTANT_API_KEY}",
             "content-type": "application/json",
         }
-        response = requests.get(url, headers=headers) # Make a GET request to the Home Assistant API
-        response_json = json.loads(response.text) # Load the response as a JSON object
-        return response_json['state'] # usually idle, cleaning, docked, paused, etc. Return the vacuum status from the JSON object
-    
-    
-    async def refresh_vacuum_state(self, state: str): # refresh the state of the vacuum using Home Assistant API
-        # 1. IDLE -> In position
-        # 2. CLEANING -> On the way to the point
-        # 3. RETURNING
+        response = requests.get(url, headers=headers, timeout=HOME_ASSISTANT_TIMEOUT)
+        response.raise_for_status()
+        return response.json()["state"]
+
+    async def refresh_vacuum_state(self, state: str) -> None:
+        """Poll Home Assistant until the vacuum reaches ``state``.
+
+        ``state`` can list several states, e.g. ``"idle, paused"``. Typical use:
+        idle/paused means "arrived at the target point", cleaning means "on the
+        way", returning means "room finished". Network errors are logged and
+        retried instead of aborting the whole run.
+        """
         while True:
-            current_state = self.get_vacuum_status().lower()
-            # print(current_state)
+            try:
+                current_state = self.get_vacuum_status()
+            except (requests.RequestException, KeyError, ValueError) as e:
+                logger.warning("Could not read vacuum state from Home Assistant: %s", e)
+            else:
+                if state_matches(state, current_state):
+                    return
+            await asyncio.sleep(STATE_POLL_INTERVAL)
 
-            if state.find(current_state) != -1 or current_state.find(state) != -1: # In Position
-                break 
+    # --- Login ---------------------------------------------------------------
 
-            await asyncio.sleep(5)
-    
-    async def login(self):
-        # Login to the Roborock API
-        self.auth = json.loads(open(f"{JSON_FILE_PATH}/{ROBOROCK_AUTH}", 'r', encoding='utf-8').read()) # Need Imporvement on hard coding
-        self.user_data = UserData.from_dict(self.auth)
+    async def login(self) -> None:
+        """Log in to Roborock and connect to the robot over the local network."""
         try:
-            # Try the cache login information first
-            self.home_data = await RoborockApiClient(username=self.credentials['email']).get_home_data_v2(user_data = self.user_data)
-        except:
-            await self.credentials_login()
-            self.auth = json.loads(open(f"{JSON_FILE_PATH}/{ROBOROCK_AUTH}", 'r', encoding='utf-8').read()) # Need Imporvement on hard coding
+            # Try the cached login information first
+            self.auth = load_json(self.auth_path)
             self.user_data = UserData.from_dict(self.auth)
-            self.home_data = await RoborockApiClient(username=self.credentials['email']).get_home_data_v2(user_data = self.user_data)
-        
-        # Get the device you want
+            self.home_data = await RoborockApiClient(
+                username=self.credentials["email"]
+            ).get_home_data_v2(user_data=self.user_data)
+        except Exception as e:
+            logger.info("Cached Roborock login failed (%s), logging in with password", e)
+            await self.credentials_login()
+            self.auth = load_json(self.auth_path)
+            self.user_data = UserData.from_dict(self.auth)
+            self.home_data = await RoborockApiClient(
+                username=self.credentials["email"]
+            ).get_home_data_v2(user_data=self.user_data)
+
+        if not self.home_data.devices:
+            raise RuntimeError("No device found on this Roborock account")
+        # Use the first robot on the account
         device = self.home_data.devices[0]
-        # Get product ids:
         product_info: dict[str, HomeDataProduct] = {
-                product.id: product for product in self.home_data.products
-            }
-        # Create the Mqtt(aka cloud required) Client
-        self.device_data = DeviceData(device, product_info[device.product_id].model)
+            product.id: product for product in self.home_data.products
+        }
+        model = product_info[device.product_id].model
+        # Ask the cloud (MQTT) for the robot's local IP, then talk to it locally
+        self.device_data = DeviceData(device, model)
         mqtt_client = RoborockMqttClientV1(self.user_data, self.device_data)
         networking = await mqtt_client.get_networking()
-        local_device_data = DeviceData(device, product_info[device.product_id].model, networking.ip)
+        if networking is None:
+            raise RuntimeError("Could not get the vacuum's local IP address")
+        local_device_data = DeviceData(device, model, networking.ip)
         self.api = RoborockLocalClientV1(local_device_data)
-        
-    async def credentials_login(self):
-        # Login to the Roborock API using the credentials
-        web_api = RoborockApiClient(username=self.credentials['email'])
-        # Login via your password
-        user_data = await web_api.pass_login(password=str(self.credentials['password']).lower())
-        
-        with open(f'{JSON_FILE_PATH}/{ROBOROCK_AUTH}', 'w') as f:
-            json.dump(user_data.as_dict(), f, indent=2)
 
-    async def refresh_rooms(self):
+    async def credentials_login(self) -> None:
+        """Log in with email + password and cache the token in the auth file."""
+        web_api = RoborockApiClient(username=self.credentials["email"])
+        user_data = await web_api.pass_login(password=str(self.credentials["password"]))
+        save_json(self.auth_path, user_data.as_dict())
+
+    async def refresh_rooms(self) -> None:
+        """Save the room (segment) mapping of the current map to ``jsons/rooms.json``."""
         rooms_data_raw = await self.api.get_room_mapping()
-        with open(f'{JSON_FILE_PATH}/rooms.json', 'w') as f:
-            f.write(json.dumps(rooms_data_raw, default=lambda o: o.__dict__, indent=2, ensure_ascii=False))
+        save_json(f"{JSON_FILE_PATH}/rooms.json", rooms_data_raw, default=lambda o: o.__dict__)
 
-    async def move_to_recognition_position(self):
-        # Move the vacuum to the recognition point in case the elevator door is closed
-        x_coord = self.position_data[f'{self.map_floor}']['recognition']['x']
-        y_coord = self.position_data[f'{self.map_floor}']['recognition']['y']
-        await self.send(RoborockCommand.APP_GOTO_TARGET, [x_coord, y_coord])
+    # --- Movement ------------------------------------------------------------
 
-    async def move_to_transition_point(self): 
-        # Move the vacuum to the transition point
-        x_coord = self.position_data[f'{self.map_floor}']['waiting']['x']
-        y_coord = self.position_data[f'{self.map_floor}']['waiting']['y']
-        await self.send(RoborockCommand.APP_GOTO_TARGET, [x_coord, y_coord])
-    
-    async def exit_elevator(self, target_floor: int):
-        # Exit the elevator using the transition point of the former floor
-        # Change the map selection to the current floor
+    def _point(self, name: str) -> list:
+        """Return ``[x, y]`` of a named point (dock, waiting, elevator, recognition) on the current floor."""
+        point = self.position_data[str(self.map_floor)][name]
+        return [point["x"], point["y"]]
+
+    async def goto_point(self, name: str) -> None:
+        await self.send(RoborockCommand.APP_GOTO_TARGET, self._point(name))
+
+    async def move_to_recognition_position(self) -> None:
+        """Move to the spot where the robot can see whether the elevator door is open."""
+        await self.goto_point("recognition")
+
+    async def move_to_transition_point(self) -> None:
+        """Move to the waiting spot in front of the elevator."""
+        await self.goto_point("waiting")
+
+    async def enter_elevator(self) -> None:
+        await self.goto_point("elevator")
+
+    async def exit_elevator(self, target_floor: int) -> None:
+        """Leave the elevator and switch the robot to ``target_floor``'s map.
+
+        The robot still uses the previous floor's map, so it drives to that
+        floor's recognition point (which lies outside the elevator), then the
+        map is changed.
+        """
         if target_floor == -2:
-            return # The function for B2 is still developing
+            return  # B2 support is still being developed
 
-        x_coord = self.position_data[f'{self.map_floor}']['recognition']['x']
-        y_coord = self.position_data[f'{self.map_floor}']['recognition']['y']
-        
-        try: 
-            await self.send(RoborockCommand.APP_GOTO_TARGET, [x_coord, y_coord])
-        except:
-            print("Goto Error")
+        try:
+            await self.goto_point("recognition")
+        except Exception:
+            logger.exception("Goto error while exiting the elevator")
             await asyncio.sleep(2)
         await asyncio.sleep(15)
-        await self.refresh_vacuum_state('idle, paused')
+        await self.refresh_vacuum_state("idle, paused")
         try:
             await asyncio.sleep(4)
             await self.api.load_multi_map(FLOOR_MAP_REFERENCE[str(target_floor)])
             await asyncio.sleep(2)
             self.map_floor = target_floor
-        except Exception as e:
-            print("Map change error " + str(e))
+        except Exception:
+            logger.exception("Map change error")
             await asyncio.sleep(2)
 
-        # Used to be while - break
-    
-    async def enter_elevator(self):
-        # Enter the elevator
-        x_coord = self.position_data[f'{self.map_floor}']['elevator']['x']
-        y_coord = self.position_data[f'{self.map_floor}']['elevator']['y']
-        await self.send(RoborockCommand.APP_GOTO_TARGET, [x_coord, y_coord])
-    
-    async def send(self, command: RoborockCommand, params: dict):
-        # Send a command to the vacuum
+    async def send(self, command: RoborockCommand, params: list) -> None:
+        """Send a raw command to the vacuum."""
         await self.api.send_command(command, params=params)
-        
-    async def stop(self):
-        # Stop the vacuum
+
+    async def stop(self) -> None:
         await self.send(RoborockCommand.APP_STOP, params=[])
         self.is_available = True
-    
-    def get_map_floor(self):
-        # Get the current map floor
+
+    def get_map_floor(self) -> int:
         return self.map_floor
+
+
+def build_vacuum() -> Vacuum:
+    """Create a ``Vacuum`` using the default file locations from ``const.py``."""
+    return Vacuum(
+        credentials=f"{JSON_FILE_PATH}/{CREDENTIALS}",
+        auth=f"{JSON_FILE_PATH}/{ROBOROCK_AUTH}",
+        positions=f"{JSON_FILE_PATH}/{POSITION_DATA}",
+        rooms=f"{JSON_FILE_PATH}/{ROOMS_DATA}",
+    )
