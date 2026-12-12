@@ -1,1 +1,2 @@
-1. Fill in the email address and password for mijia in "credentials.json", the username is your username on Mijia APP
+1. Fill in "credentials.json": "username" is your Mijia (Xiaomi Home) username, "email" and "password" are for your Roborock account.
+2. See README.md for the full setup.

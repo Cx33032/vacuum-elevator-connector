@@ -1,122 +1,120 @@
-import json, os, time, sys
-sys.path.extend(['.', '..']) # for local imports
-from mijiaAPI import mijiaAPI, mijiaDevices, mijiaLogin
-from mijiaAPI import get_device_info
+"""Control the home elevator through Mijia IoT switches.
 
+Each floor's call button is wired to a Xiaomi smart switch. "Pressing" a
+button means toggling the switch that is named after that floor.
+"""
+import logging
+import os
+import time
 
-from utils import qr_code_login
+from mijiaAPI import get_device_info, mijiaAPI, mijiaDevice
+
 from const import (
-    SWITCH_MODEL_ID,
-    DEV_INFO_PATH,
-    JSON_FILE_PATH,
-    ELEVATOR_DEVICE_ID,
-    DEVICES_LIST,
     CREDENTIALS,
+    DEV_INFO_PATH,
+    DEVICES_LIST,
+    ELEVATOR_DEVICE_ID,
+    ELEVATOR_SWITCH_NAME_SUFFIX,
+    JSON_FILE_PATH,
     MIJIA_AUTH,
+    SWITCH_MODEL_ID,
 )
+from utils import load_json, qr_code_login, save_json
+
+logger = logging.getLogger(__name__)
+
 
 class Elevator:
-    def __init__(self, credentials: str, auth: str, devices: str, elevator_did: str, dev_info: str, model: str = SWITCH_MODEL_ID): # auth, devices, elevator_did are paths to json files
-        # Load the credentials from the json file
-        self.credentials = json.loads(open(credentials, 'r', encoding='utf-8').read())
-        # Load the authentication details from the json file
-        self.auth = json.loads(open(auth, 'r', encoding='utf-8').read())
-        # Load the devices from the json file
-        self.devices = json.loads(open(devices, 'r', encoding='utf-8').read())
-        # Load the elevator device id from the json file
-        self.elevator_did = json.loads(open(elevator_did, 'r', encoding='utf-8').read())
-        # Load the device information from the json file
-        self.dev_info = json.loads(open(dev_info, 'r', encoding='utf-8').read())
-        # Create an instance of the mijiaAPI class with the authentication details
+    def __init__(
+        self,
+        credentials: str,
+        auth: str,
+        devices: str,
+        elevator_did: str,
+        dev_info: str,
+        model: str = SWITCH_MODEL_ID,
+    ):
+        """All arguments except ``model`` are paths to JSON files."""
+        self.credentials = load_json(credentials)
+        self.auth_path = auth
+        self.auth = load_json(auth)
+        self.devices = load_json(devices)
+        self.elevator_did = load_json(elevator_did)
+        self.dev_info = load_json(dev_info)
+        self.model = model
+
         try:
             self.api = mijiaAPI(self.auth)
-        except:
-            qr_code_login()
-            self.auth = json.loads(open(auth, 'r', encoding='utf-8').read())
+        except Exception as e:
+            # The saved token is missing or invalid: ask for a new QR code login.
+            logger.warning("Mijia auth invalid (%s), starting QR code login", e)
+            self.auth = qr_code_login(self.auth_path)
             self.api = mijiaAPI(self.auth)
-        # Set the model to the default value
-        self.model = model
-    
-    def click_floor(self, target_floor: int):
-        # Loop through the list of elevators
+
+    def get_floor_did(self, floor: int) -> str:
+        """Return the Mijia device id of the switch that calls ``floor``."""
+        name = f"{floor}{ELEVATOR_SWITCH_NAME_SUFFIX}"
         for elevator in self.elevator_did:
-            # Check if the elevator name contains the target floor
-            if elevator['name'] == (str(target_floor) + '楼电梯'):
-                # If it does, set the target_did to the elevator's did
-                target_did = elevator['did']
-                # Break out of the loop
-                break
-        # Create a new device object with the target_did
-        device = mijiaDevices(api=self.api, dev_info=self.dev_info, did=target_did, sleep_time=2)
-        # Run the toggle action on the device
-        device.run_action('toggle')
+            if elevator.get("name") == name:
+                return elevator["did"]
+        raise ValueError(
+            f"No elevator switch named '{name}' in {JSON_FILE_PATH}/{ELEVATOR_DEVICE_ID}. "
+            "Run `python elevator.py` to refresh the device list."
+        )
 
-    def get_device_details(self):
-        # Get device information using the model
+    def click_floor(self, target_floor: int) -> None:
+        """Press the elevator button of ``target_floor`` (toggle its switch)."""
+        device = mijiaDevice(
+            api=self.api,
+            dev_info=self.dev_info,
+            did=self.get_floor_did(target_floor),
+            sleep_time=2,
+        )
+        device.run_action("toggle")
+
+    def get_device_details(self) -> None:
+        """Download the switch model's spec into ``dev_info/<model>.json``."""
         info = get_device_info(self.model)
+        os.makedirs(DEV_INFO_PATH, exist_ok=True)
+        save_json(f"{DEV_INFO_PATH}/{self.model}.json", info)
+        self.dev_info = info
 
-        # Check if the directory 'dev_info' exists, if not create it
-        if not os.path.exists(DEV_INFO_PATH):
-            os.mkdir(DEV_INFO_PATH)
+    def refresh_device_list(self) -> None:
+        """Fetch every device on the Mijia account into ``jsons/devices.json``."""
+        devices = self.api.get_devices_list()["list"]
+        save_json(f"{JSON_FILE_PATH}/{DEVICES_LIST}", devices)
+        self.devices = devices
 
-        # Open a file in write mode with the model name as the filename
-        with open(f'{DEV_INFO_PATH}/{self.model}.json', 'w', encoding='utf-8') as f:
-            # Dump the device information into the file
-            json.dump(info, f, ensure_ascii=False, indent=2)
-        
-        # Sleep for 2 seconds
-        time.sleep(2)
-        
-        # Load the device information from the file
-        self.dev_info = json.loads(open(f'{DEV_INFO_PATH}/{self.model}.json', 'r', encoding='utf-8').read())
-    
-    def refresh_device_list(self):
-        # Get the list of devices from the API
-        devices = self.api.get_devices_list()['list']
-        
-        # Open the {DEVICES_LIST} file in write mode and write the devices list to it
-        with open(f'{JSON_FILE_PATH}/{DEVICES_LIST}', 'w', encoding='utf-8') as f:
-            json.dump(devices, f, indent=2, ensure_ascii=False)
-        
-        # Wait for 2 seconds
-        time.sleep(2) 
-        
-        # Read the {DEVICES_LIST} file and load it into the devices variable
-        self.devices = json.loads(open(f'{JSON_FILE_PATH}/{DEVICES_LIST}', 'r', encoding='utf-8').read())
-        
-    
-    def refresh_floor_list(self):
-        # Create an empty list to store the elevator device IDs
-        elevator_did_list = []
+    def refresh_floor_list(self) -> None:
+        """Keep only the elevator switches and save them to ``jsons/elevator_did.json``."""
+        elevator_did_list = [
+            {"name": device["name"], "did": device["did"]}
+            for device in self.devices
+            if device.get("model") == self.model
+        ]
+        save_json(f"{JSON_FILE_PATH}/{ELEVATOR_DEVICE_ID}", elevator_did_list)
+        self.elevator_did = elevator_did_list
 
-        # Iterate through the devices list
-        for device in self.devices:
-            # Check if the device model matches the elevator model
-            if device['model'] == self.model:
-                # Append the device name and device ID to the elevator_did_list
-                elevator_did_list.append({'name': device['name'],'did': device['did']})
-        
-        # Convert the elevator_did_list to a JSON string
-        elevator_did_list = json.dumps(list(elevator_did_list), indent=2, ensure_ascii=False)
-        # Write the JSON string to a file
-        with open(f'{JSON_FILE_PATH}/{ELEVATOR_DEVICE_ID}', 'w', encoding='utf-8') as f:
-            f.write(elevator_did_list)
-            
-        # Load the JSON string from the file and store it in the elevator_did attribute
-        self.elevator_did = json.loads(open(f'{JSON_FILE_PATH}/{ELEVATOR_DEVICE_ID}', 'r', encoding='utf-8').read())
-        
-if __name__ == '__main__':
-    model = SWITCH_MODEL_ID
-    credentials = f'{JSON_FILE_PATH}/{CREDENTIALS}'
-    auth = f'{JSON_FILE_PATH}/{MIJIA_AUTH}'
-    devices = f'{JSON_FILE_PATH}/{DEVICES_LIST}'
-    elevator_did = f'{JSON_FILE_PATH}/{ELEVATOR_DEVICE_ID}'
-    dev_info = f'{DEV_INFO_PATH}/{model}.json'
-        
-    elevator = Elevator(credentials=credentials, auth=auth, devices=devices, elevator_did=elevator_did, dev_info=dev_info)
-    print(elevator.model)
+
+def build_elevator(model: str = SWITCH_MODEL_ID) -> Elevator:
+    """Create an ``Elevator`` using the default file locations from ``const.py``."""
+    return Elevator(
+        credentials=f"{JSON_FILE_PATH}/{CREDENTIALS}",
+        auth=f"{JSON_FILE_PATH}/{MIJIA_AUTH}",
+        devices=f"{JSON_FILE_PATH}/{DEVICES_LIST}",
+        elevator_did=f"{JSON_FILE_PATH}/{ELEVATOR_DEVICE_ID}",
+        dev_info=f"{DEV_INFO_PATH}/{model}.json",
+        model=model,
+    )
+
+
+if __name__ == "__main__":
+    # One-time setup: log in to Mijia and discover the elevator switches.
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    elevator = build_elevator()
+    logger.info("Switch model: %s", elevator.model)
     elevator.refresh_device_list()
-    # time.sleep(1)
     elevator.refresh_floor_list()
+    logger.info("Found %d elevator switches: %s", len(elevator.elevator_did),
+                ", ".join(e["name"] for e in elevator.elevator_did))
     time.sleep(1)
-    # elevator.click_floor(2)

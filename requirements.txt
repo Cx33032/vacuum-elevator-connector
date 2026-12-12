@@ -1,4 +1,7 @@
-requests
-python-roborock
-mijiaAPI
-pyshark
+# Versions are pinned to the APIs this code was written against.
+# mijiaAPI 2.x+ and python-roborock 3.x+ changed or removed the classes used here.
+requests>=2.32,<3
+mijiaAPI>=1.5,<2
+python-roborock>=2.50,<3
+qrcode>=8,<9        # QR login image (gradio_mijia_login.py)
+pillow>=11,<12

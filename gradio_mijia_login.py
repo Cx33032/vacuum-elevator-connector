@@ -1,143 +1,104 @@
-import os, time, json, requests
-from urllib import parse
-import qrcode
-from PIL import Image
+"""Mijia QR code login that returns the QR code as an image.
 
+``mijiaAPI``'s own ``QRlogin`` prints the QR code in the terminal. This
+subclass is meant for a GUI (e.g. Gradio): show the image from
+``generate_qr_code()`` to the user, then call ``get_auth()`` which waits for
+the scan and returns the auth data.
+
+    login = GradioMijiaLogin()
+    image, qr_data = login.generate_qr_code()
+    # ... display `image` ...
+    auth = login.get_auth(qr_data)
+"""
+import json
+import time
+from urllib import parse
+
+import qrcode
+import requests
 from mijiaAPI import mijiaLogin
 from mijiaAPI.urls import qrURL
+
+LOGIN_TIMEOUT = 60  # seconds to wait for the user to scan the QR code
+
 
 class LoginError(Exception):
     def __init__(self, code: int, message: str):
         self.code = code
         self.message = message
-        super().__init__(f'Error code: {code}, message: {message}')
+        super().__init__(f"Error code: {code}, message: {message}")
+
+
+def _parse_jsonp(text: str) -> dict:
+    """Xiaomi answers with ``&&&START&&&{...}``: drop the 11-char prefix."""
+    return json.loads(text[11:])
+
 
 class GradioMijiaLogin(mijiaLogin):
-    def QRlogin(self) -> tuple:
-        """
-        login with QR code, but instead of printing in terminal,
-        return (PIL.Image, auth_data)
-        """
+    def _request_qr_login(self) -> dict:
+        """Ask Xiaomi for a QR login session (contains ``loginUrl`` and ``lp``)."""
         data = self._get_index()
-        location = data['location']
-        location_parsed = parse.parse_qs(parse.urlparse(location).query)
+        location_parsed = parse.parse_qs(parse.urlparse(data["location"]).query)
         params = {
-            '_qrsize': 240,
-            'qs': data['qs'],
-            'bizDeviceType': '',
-            'callback': data['callback'],
-            '_json': 'true',
-            'theme': '',
-            'sid': 'xiaomiio',
-            'needTheme': 'false',
-            'showActiveX': 'false',
-            'serviceParam': location_parsed['serviceParam'][0],
-            '_local': 'zh_CN',
-            '_sign': data['_sign'],
-            '_dc': str(int(time.time() * 1000)),
+            "_qrsize": 240,
+            "qs": data["qs"],
+            "bizDeviceType": "",
+            "callback": data["callback"],
+            "_json": "true",
+            "theme": "",
+            "sid": "xiaomiio",
+            "needTheme": "false",
+            "showActiveX": "false",
+            "serviceParam": location_parsed["serviceParam"][0],
+            "_local": "zh_CN",
+            "_sign": data["_sign"],
+            "_dc": str(int(time.time() * 1000)),
         }
-        url = qrURL + '?' + parse.urlencode(params)
-        ret = self.session.get(url)
+        ret = self.session.get(qrURL + "?" + parse.urlencode(params))
         if ret.status_code != 200:
-            raise LoginError(ret.status_code, f'Failed to get QR code URL, {ret.text}')
-        ret_data = json.loads(ret.text[11:])
-        if ret_data['code'] != 0:
-            raise LoginError(ret_data['code'], ret_data['desc'])
-        
-        loginurl = ret_data['loginUrl']
+            raise LoginError(ret.status_code, f"Failed to get QR code URL, {ret.text}")
+        ret_data = _parse_jsonp(ret.text)
+        if ret_data["code"] != 0:
+            raise LoginError(ret_data["code"], ret_data["desc"])
+        return ret_data
 
-        # ✅ 用 qrcode 库生成二维码图片 (PIL.Image)
-        qr_img = qrcode.make(loginurl)
-
-        # 等待用户扫码
-        try:
-            ret = self.session.get(ret_data['lp'], timeout=60, headers={'Connection': 'keep-alive'})
-        except requests.exceptions.Timeout:
-            raise LoginError(-1, 'Timeout, please try again')
-        if ret.status_code != 200:
-            raise LoginError(ret.status_code, f'Failed to wait for login, {ret.text}')
-        ret_data = json.loads(ret.text[11:])
-        if ret_data['code'] != 0:
-            raise LoginError(ret_data['code'], ret_data['desc'])
-
-        auth_data = {
-            'userId': ret_data['userId'],
-            'ssecurity': ret_data['ssecurity'],
-            'deviceId': data['deviceId'],
-        }
-        ret = self.session.get(ret_data['location'])
-        if ret.status_code != 200:
-            raise LoginError(ret.status_code, f'Failed to get location, {ret.text}')
-        cookies = self.session.cookies.get_dict()
-        auth_data['serviceToken'] = cookies['serviceToken']
-        self.auth_data = auth_data
-
-        # ✅ 返回 (二维码图像, 授权信息)
-        return qr_img, auth_data
-    
     def generate_qr_code(self) -> tuple:
-        """
-        login with QR code, but instead of printing in terminal,
-        return PIL.Image
-        """
-        data = self._get_index()
-        location = data['location']
-        location_parsed = parse.parse_qs(parse.urlparse(location).query)
-        params = {
-            '_qrsize': 240,
-            'qs': data['qs'],
-            'bizDeviceType': '',
-            'callback': data['callback'],
-            '_json': 'true',
-            'theme': '',
-            'sid': 'xiaomiio',
-            'needTheme': 'false',
-            'showActiveX': 'false',
-            'serviceParam': location_parsed['serviceParam'][0],
-            '_local': 'zh_CN',
-            '_sign': data['_sign'],
-            '_dc': str(int(time.time() * 1000)),
-        }
-        url = qrURL + '?' + parse.urlencode(params)
-        ret = self.session.get(url)
-        if ret.status_code != 200:
-            raise LoginError(ret.status_code, f'Failed to get QR code URL, {ret.text}')
-        ret_data = json.loads(ret.text[11:])
-        if ret_data['code'] != 0:
-            raise LoginError(ret_data['code'], ret_data['desc'])
-        
-        loginurl = ret_data['loginUrl']
+        """Return ``(PIL.Image, qr_data)``. Pass ``qr_data`` to ``get_auth``."""
+        qr_data = self._request_qr_login()
+        qr_img = qrcode.make(qr_data["loginUrl"]).get_image()
+        return qr_img, qr_data
 
-        # ✅ 用 qrcode 库生成二维码图片 (PIL.Image)
-        qr_img = qrcode.make(loginurl)
-        
-        qr_img = qr_img.get_image()  # 确保是 RGB 模式
-        
-        return qr_img, ret_data
-
-    def get_auth(self, ret_data) -> dict:
-        data = self._get_index()
-        # 等待用户扫码
+    def get_auth(self, qr_data: dict) -> dict:
+        """Wait until the QR code from ``generate_qr_code`` is scanned; return auth data."""
         try:
-            ret = self.session.get(ret_data['lp'], timeout=60, headers={'Connection': 'keep-alive'})
+            ret = self.session.get(qr_data["lp"], timeout=LOGIN_TIMEOUT, headers={"Connection": "keep-alive"})
         except requests.exceptions.Timeout:
-            raise LoginError(-1, 'Timeout, please try again')
+            raise LoginError(-1, "Timeout, please try again")
         if ret.status_code != 200:
-            raise LoginError(ret.status_code, f'Failed to wait for login, {ret.text}')
-        ret_data = json.loads(ret.text[11:])
-        if ret_data['code'] != 0:
-            raise LoginError(ret_data['code'], ret_data['desc'])
+            raise LoginError(ret.status_code, f"Failed to wait for login, {ret.text}")
+        ret_data = _parse_jsonp(ret.text)
+        if ret_data["code"] != 0:
+            raise LoginError(ret_data["code"], ret_data["desc"])
 
-        auth_data = {
-            'userId': ret_data['userId'],
-            'ssecurity': ret_data['ssecurity'],
-            'deviceId': data['deviceId'],
-        }
-        ret = self.session.get(ret_data['location'])
+        ret = self.session.get(ret_data["location"])
         if ret.status_code != 200:
-            raise LoginError(ret.status_code, f'Failed to get location, {ret.text}')
+            raise LoginError(ret.status_code, f"Failed to get location, {ret.text}")
         cookies = self.session.cookies.get_dict()
-        auth_data['serviceToken'] = cookies['serviceToken']
-        self.auth_data = auth_data
-        
-        return auth_data
+
+        self.auth_data = {
+            "userId": ret_data["userId"],
+            "ssecurity": ret_data["ssecurity"],
+            "deviceId": self.deviceId,
+            "serviceToken": cookies["serviceToken"],
+        }
+        return self.auth_data
+
+    def QRlogin(self) -> tuple:
+        """Log in and return ``(PIL.Image, auth_data)``.
+
+        Note: this blocks until the code is scanned *before* returning the image,
+        so the image can't be shown in time. Prefer ``generate_qr_code`` +
+        ``get_auth``. Kept for backward compatibility.
+        """
+        qr_img, qr_data = self.generate_qr_code()
+        return qr_img, self.get_auth(qr_data)
